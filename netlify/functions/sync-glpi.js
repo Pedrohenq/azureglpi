@@ -1,78 +1,91 @@
 // netlify/functions/sync-glpi.js
-// Polling agendado: busca tickets novos/atualizados no GLPI e sincroniza com Azure
-// Chamado pelo Netlify Scheduled Functions (a cada 5 minutos)
-// Também pode ser chamado manualmente via POST /api/sync-glpi
+// Sincroniza tickets GLPI → Azure via polling (sem precisar de webhook no GLPI)
 
 const { db } = require('./_firebase');
 
 const HEADERS = { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json' };
 
-// ── GLPI helpers ──────────────────────────────────────────────────────────────
+// ── Helpers GLPI ──────────────────────────────────────────────────────────────
 
-async function glpiSession(config) {
+async function glpiInitSession(config) {
   const { glpiUrl, glpiAppToken, glpiUserToken, glpiLogin, glpiPassword } = config;
-  const headers = { 'App-Token': glpiAppToken, 'Content-Type': 'application/json' };
+
+  if (!glpiUrl) throw new Error('URL do GLPI não configurada');
+  if (!glpiAppToken) throw new Error('App Token do GLPI não configurado');
+
+  const headers = {
+    'App-Token': glpiAppToken,
+    'Content-Type': 'application/json',
+  };
+
   if (glpiUserToken) {
     headers['Authorization'] = `user_token ${glpiUserToken}`;
-  } else {
+  } else if (glpiLogin && glpiPassword) {
     headers['Authorization'] = `Basic ${Buffer.from(`${glpiLogin}:${glpiPassword}`).toString('base64')}`;
+  } else {
+    throw new Error('Informe User Token ou Login/Senha do GLPI');
   }
-  const res = await fetch(`${glpiUrl}/apirest.php/initSession`, { headers });
-  if (!res.ok) throw new Error(`GLPI auth failed: ${res.status}`);
+
+  const res = await fetch(`${glpiUrl}/apirest.php/initSession`, { method: 'GET', headers });
+
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`GLPI initSession falhou (${res.status}): ${txt.substring(0, 200)}`);
+  }
+
   const data = await res.json();
+  if (!data.session_token) throw new Error('GLPI não retornou session_token');
   return data.session_token;
 }
 
-async function glpiKillSession(config, sessionToken) {
+async function glpiKillSession(glpiUrl, appToken, sessionToken) {
   try {
-    await fetch(`${config.glpiUrl}/apirest.php/killSession`, {
-      headers: { 'App-Token': config.glpiAppToken, 'Session-Token': sessionToken },
+    await fetch(`${glpiUrl}/apirest.php/killSession`, {
+      method: 'GET',
+      headers: { 'App-Token': appToken, 'Session-Token': sessionToken },
     });
-  } catch (e) { /* ignora */ }
+  } catch (_) {}
 }
 
-async function glpiGetTickets(config, sessionToken, lastSync) {
-  const { glpiUrl, glpiAppToken } = config;
-
-  // Busca tickets modificados desde lastSync
-  const since = lastSync ? new Date(lastSync).toISOString().replace('T', ' ').substring(0, 19) : null;
-
-  let url = `${glpiUrl}/apirest.php/Ticket?expand_dropdowns=true&get_hateoas=false&range=0-50&order=DESC&sort=15`;
-  if (since) {
-    url += `&searchText[15]=${encodeURIComponent(since)}`;
-  }
+async function glpiGetTickets(glpiUrl, appToken, sessionToken) {
+  // Busca os 50 tickets mais recentes ordenados por data de modificação
+  const url = `${glpiUrl}/apirest.php/Ticket?expand_dropdowns=true&get_hateoas=false&range=0-49&order=DESC&sort=19`;
 
   const res = await fetch(url, {
+    method: 'GET',
     headers: {
-      'App-Token': glpiAppToken,
+      'App-Token': appToken,
       'Session-Token': sessionToken,
-      'Content-Type': 'application/json',
     },
   });
 
-  if (res.status === 206 || res.ok) {
+  // 206 = resposta parcial, também é válida
+  if (res.status === 200 || res.status === 206) {
+    const data = await res.json();
+    return Array.isArray(data) ? data : [];
+  }
+
+  if (res.status === 401) throw new Error('Sessão GLPI expirou');
+  return [];
+}
+
+async function glpiGetFollowups(glpiUrl, appToken, sessionToken, ticketId) {
+  const res = await fetch(
+    `${glpiUrl}/apirest.php/Ticket/${ticketId}/ITILFollowup?range=0-99`,
+    { method: 'GET', headers: { 'App-Token': appToken, 'Session-Token': sessionToken } }
+  );
+  if (res.status === 200 || res.status === 206) {
     const data = await res.json();
     return Array.isArray(data) ? data : [];
   }
   return [];
 }
 
-async function glpiGetTicketFollowups(config, sessionToken, ticketId) {
-  const { glpiUrl, glpiAppToken } = config;
-  const res = await fetch(`${glpiUrl}/apirest.php/Ticket/${ticketId}/ITILFollowup`, {
-    headers: { 'App-Token': glpiAppToken, 'Session-Token': sessionToken },
-  });
-  if (!res.ok) return [];
-  const data = await res.json();
-  return Array.isArray(data) ? data : [];
-}
-
-async function glpiAddFollowup(config, sessionToken, ticketId, content) {
-  const { glpiUrl, glpiAppToken } = config;
+async function glpiAddFollowup(glpiUrl, appToken, sessionToken, ticketId, content) {
   const res = await fetch(`${glpiUrl}/apirest.php/Ticket/${ticketId}/ITILFollowup`, {
     method: 'POST',
     headers: {
-      'App-Token': glpiAppToken,
+      'App-Token': appToken,
       'Session-Token': sessionToken,
       'Content-Type': 'application/json',
     },
@@ -80,48 +93,59 @@ async function glpiAddFollowup(config, sessionToken, ticketId, content) {
       input: { items_id: parseInt(ticketId), itemtype: 'Ticket', content, is_private: 0 },
     }),
   });
-  if (!res.ok) throw new Error(`GLPI followup error: ${res.status}`);
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`GLPI addFollowup (${res.status}): ${txt.substring(0, 150)}`);
+  }
   return res.json();
 }
 
-// ── Azure helpers ─────────────────────────────────────────────────────────────
+// ── Helpers Azure ─────────────────────────────────────────────────────────────
+
+function azureHeaders(pat) {
+  return {
+    'Authorization': `Basic ${Buffer.from(`:${pat}`).toString('base64')}`,
+    'Content-Type': 'application/json',
+  };
+}
 
 async function azureCreateWorkItem(config, ticket) {
   const { azureOrg, azureProject, azurePat, azureWorkItemType, azureAreaPath, azureIterationPath } = config;
-  const token = Buffer.from(`:${azurePat}`).toString('base64');
-  const type = azureWorkItemType || 'Task';
+  const type = encodeURIComponent(azureWorkItemType || 'Task');
 
-  const priorityMap = { 1: 1, 2: 2, 3: 3, 4: 4, 5: 4 };
-  const body = [
-    { op: 'add', path: '/fields/System.Title', value: `[GLPI #${ticket.id}] ${ticket.name}` },
-    { op: 'add', path: '/fields/System.Description', value: `<b>Chamado GLPI:</b> #${ticket.id}<br/><b>Solicitante:</b> ${ticket.users_id_recipient || 'N/A'}<br/><b>Status:</b> ${ticket.status || 'N/A'}<br/><hr/>${ticket.content || ''}` },
-    { op: 'add', path: '/fields/Microsoft.VSTS.Common.Priority', value: priorityMap[ticket.priority] || 3 },
-    { op: 'add', path: '/fields/System.Tags', value: `GLPI;glpi-${ticket.id}` },
+  const patchBody = [
+    { op: 'add', path: '/fields/System.Title', value: `[GLPI #${ticket.id}] ${ticket.name || 'Sem título'}` },
+    {
+      op: 'add', path: '/fields/System.Description',
+      value: `<b>Chamado GLPI #${ticket.id}</b><br/><b>Status:</b> ${ticket.status || ''}<br/><b>Prioridade:</b> ${ticket.priority || ''}<br/><hr/>${ticket.content || ''}`,
+    },
+    { op: 'add', path: '/fields/System.Tags', value: `GLPI;glpi-id-${ticket.id}` },
   ];
-  if (azureAreaPath) body.push({ op: 'add', path: '/fields/System.AreaPath', value: azureAreaPath });
-  if (azureIterationPath) body.push({ op: 'add', path: '/fields/System.IterationPath', value: azureIterationPath });
+
+  if (azureAreaPath) patchBody.push({ op: 'add', path: '/fields/System.AreaPath', value: azureAreaPath });
+  if (azureIterationPath) patchBody.push({ op: 'add', path: '/fields/System.IterationPath', value: azureIterationPath });
 
   const res = await fetch(
-    `https://dev.azure.com/${azureOrg}/${azureProject}/_apis/wit/workitems/$${encodeURIComponent(type)}?api-version=7.1`,
+    `https://dev.azure.com/${azureOrg}/${azureProject}/_apis/wit/workitems/$${type}?api-version=7.1`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json-patch+json', Authorization: `Basic ${token}` },
-      body: JSON.stringify(body),
+      headers: { ...azureHeaders(azurePat), 'Content-Type': 'application/json-patch+json' },
+      body: JSON.stringify(patchBody),
     }
   );
+
   if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Azure create error: ${res.status} - ${err.substring(0, 200)}`);
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Azure createWorkItem (${res.status}): ${txt.substring(0, 200)}`);
   }
   return res.json();
 }
 
 async function azureGetComments(config, workItemId) {
   const { azureOrg, azureProject, azurePat } = config;
-  const token = Buffer.from(`:${azurePat}`).toString('base64');
   const res = await fetch(
     `https://dev.azure.com/${azureOrg}/${azureProject}/_apis/wit/workitems/${workItemId}/comments?api-version=7.1-preview.3`,
-    { headers: { Authorization: `Basic ${token}` } }
+    { method: 'GET', headers: azureHeaders(azurePat) }
   );
   if (!res.ok) return [];
   const data = await res.json();
@@ -130,128 +154,122 @@ async function azureGetComments(config, workItemId) {
 
 async function azureAddComment(config, workItemId, text) {
   const { azureOrg, azureProject, azurePat } = config;
-  const token = Buffer.from(`:${azurePat}`).toString('base64');
   const res = await fetch(
     `https://dev.azure.com/${azureOrg}/${azureProject}/_apis/wit/workitems/${workItemId}/comments?api-version=7.1-preview.3`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Basic ${token}` },
+      headers: azureHeaders(azurePat),
       body: JSON.stringify({ text }),
     }
   );
-  if (!res.ok) throw new Error(`Azure comment error: ${res.status}`);
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Azure addComment (${res.status}): ${txt.substring(0, 150)}`);
+  }
   return res.json();
 }
 
-// ── Main sync ─────────────────────────────────────────────────────────────────
+// ── Sync principal ────────────────────────────────────────────────────────────
 
 async function runSync() {
+  // 1. Carrega configuração
   const configSnap = await db.get('config', 'integration');
-  if (!configSnap.exists) throw new Error('Configuração não encontrada');
+  if (!configSnap.exists) {
+    throw new Error('Configuração não encontrada. Salve as configurações primeiro.');
+  }
   const config = configSnap.data();
 
-  // Lê estado da última sincronização
+  // 2. Carrega estado anterior
   const stateSnap = await db.get('sync_state', 'last_sync');
   const state = stateSnap.exists ? stateSnap.data() : {};
-  const lastSync = state.lastSync || null;
-  const processedFollowups = state.processedFollowups || [];
-  const processedAzureComments = state.processedAzureComments || [];
+  const knownFollowups = new Set(state.knownFollowups || []);
+  const knownAzureComments = new Set(state.knownAzureComments || []);
 
-  const results = { created: 0, followupsSynced: 0, azureCommentsSynced: 0, errors: [] };
+  const stats = { ticketsProcessed: 0, workItemsCreated: 0, followupsSynced: 0, azureCommentsSynced: 0, errors: [] };
 
-  let sessionToken;
-  try {
-    sessionToken = await glpiSession(config);
-  } catch (e) {
-    throw new Error(`Falha ao autenticar no GLPI: ${e.message}`);
-  }
+  // 3. Abre sessão GLPI
+  const sessionToken = await glpiInitSession(config);
 
   try {
-    // 1. Busca tickets recentes do GLPI
-    const tickets = await glpiGetTickets(config, sessionToken, lastSync);
+    // 4. Busca tickets do GLPI
+    const tickets = await glpiGetTickets(config.glpiUrl, config.glpiAppToken, sessionToken);
+    stats.ticketsProcessed = tickets.length;
 
     for (const ticket of tickets) {
       try {
-        // Verifica se já tem mapeamento
-        const existing = await db.query('ticket_mappings', 'glpiId', '==', String(ticket.id));
+        const glpiId = String(ticket.id);
 
+        // Verifica mapeamento existente
+        const existingMaps = await db.query('ticket_mappings', 'glpiId', '==', glpiId);
         let azureId;
 
-        if (existing.length === 0) {
-          // Cria novo work item no Azure
+        if (existingMaps.length === 0) {
+          // Cria novo Work Item no Azure
           const azureItem = await azureCreateWorkItem(config, ticket);
-          azureId = azureItem.id;
+          azureId = String(azureItem.id);
 
-          await db.add('ticket_mappings', {
-            glpiId: String(ticket.id),
-            azureId: String(azureId),
-          });
-
+          await db.add('ticket_mappings', { glpiId, azureId });
           await db.add('sync_logs', {
             type: 'glpi_to_azure',
             status: 'success',
-            details: { action: 'created', glpiId: ticket.id, azureId, source: 'polling' },
+            details: { action: 'created', glpiId, azureId, ticketName: ticket.name },
           });
-
-          results.created++;
+          stats.workItemsCreated++;
         } else {
-          azureId = existing[0].data().azureId;
+          azureId = existingMaps[0].data().azureId;
         }
 
-        // 2. Sincroniza followups do GLPI → Azure
-        const followups = await glpiGetTicketFollowups(config, sessionToken, ticket.id);
+        // 5. Followups GLPI → Azure
+        const followups = await glpiGetFollowups(config.glpiUrl, config.glpiAppToken, sessionToken, ticket.id);
         for (const fu of followups) {
-          const fuKey = `glpi-${ticket.id}-fu-${fu.id}`;
-          if (processedFollowups.includes(fuKey)) continue;
+          const key = `glpi-${glpiId}-fu-${fu.id}`;
+          if (knownFollowups.has(key)) continue;
 
-          const comment = `<b>[GLPI] Followup #${fu.id}:</b><br/>${fu.content || ''}`;
-          await azureAddComment(config, azureId, comment);
-
-          processedFollowups.push(fuKey);
-          results.followupsSynced++;
+          await azureAddComment(config, azureId, `<b>[GLPI Followup]</b><br/>${fu.content || ''}`);
+          knownFollowups.add(key);
+          stats.followupsSynced++;
         }
 
-        // 3. Sincroniza comentários do Azure → GLPI
+        // 6. Comentários Azure → GLPI
         const azureComments = await azureGetComments(config, azureId);
         for (const comment of azureComments) {
-          const commentKey = `azure-${azureId}-c-${comment.id}`;
-          if (processedAzureComments.includes(commentKey)) continue;
-          // Ignora comentários que vieram do próprio GLPI
-          if (comment.text && comment.text.includes('[GLPI]')) {
-            processedAzureComments.push(commentKey);
+          const key = `azure-${azureId}-c-${comment.id}`;
+          if (knownAzureComments.has(key)) continue;
+
+          // Ignora comentários que já vieram do GLPI (evita loop)
+          const text = comment.text || '';
+          if (text.includes('[GLPI') || text.includes('GLPI Followup')) {
+            knownAzureComments.add(key);
             continue;
           }
 
-          const author = comment.createdBy?.displayName || 'Azure';
-          const glpiComment = `[Azure DevOps - ${author}]:\n${comment.text || ''}`;
-          await glpiAddFollowup(config, sessionToken, ticket.id, glpiComment);
-
-          processedAzureComments.push(commentKey);
-          results.azureCommentsSynced++;
+          const author = comment.createdBy?.displayName || 'Azure DevOps';
+          await glpiAddFollowup(
+            config.glpiUrl, config.glpiAppToken, sessionToken,
+            ticket.id,
+            `[Azure DevOps - ${author}]:\n${text.replace(/<[^>]*>/g, '')}`
+          );
+          knownAzureComments.add(key);
+          stats.azureCommentsSynced++;
         }
 
-      } catch (e) {
-        results.errors.push({ ticketId: ticket.id, error: e.message });
-        await db.add('sync_logs', {
-          type: 'sync_error',
-          status: 'error',
-          details: { ticketId: ticket.id, error: e.message },
-        });
+      } catch (ticketErr) {
+        stats.errors.push({ glpiId: ticket.id, error: ticketErr.message });
       }
     }
 
-    // Salva estado atualizado (mantém só os últimos 500 IDs para não crescer demais)
+    // 7. Salva estado atualizado (mantém máx 1000 chaves)
     await db.set('sync_state', 'last_sync', {
       lastSync: new Date().toISOString(),
-      processedFollowups: processedFollowups.slice(-500),
-      processedAzureComments: processedAzureComments.slice(-500),
+      knownFollowups: [...knownFollowups].slice(-1000),
+      knownAzureComments: [...knownAzureComments].slice(-1000),
     });
 
   } finally {
-    await glpiKillSession(config, sessionToken);
+    await glpiKillSession(config.glpiUrl, config.glpiAppToken, sessionToken);
   }
 
-  return results;
+  return stats;
 }
 
 // ── Handler ───────────────────────────────────────────────────────────────────
@@ -259,36 +277,33 @@ async function runSync() {
 exports.handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 200, headers: HEADERS, body: '' };
 
-  // Aceita GET e POST (GET para scheduled, POST para manual)
   try {
-    const results = await runSync();
+    const stats = await runSync();
 
     await db.add('sync_logs', {
       type: 'polling_sync',
       status: 'success',
-      details: {
-        ...results,
-        triggeredBy: event.httpMethod === 'POST' ? 'manual' : 'scheduled',
-      },
-    });
+      details: { ...stats, triggeredBy: event.httpMethod === 'POST' ? 'manual' : 'scheduled' },
+    }).catch(() => {});
 
     return {
       statusCode: 200,
       headers: HEADERS,
-      body: JSON.stringify({ message: 'Sincronização concluída', results }),
+      body: JSON.stringify({ ok: true, stats }),
     };
-  } catch (e) {
-    console.error('Sync error:', e);
+  } catch (err) {
+    console.error('[sync-glpi] ERRO:', err.message);
+
     await db.add('sync_logs', {
       type: 'polling_sync',
       status: 'error',
-      details: { error: e.message },
+      details: { error: err.message },
     }).catch(() => {});
 
     return {
       statusCode: 500,
       headers: HEADERS,
-      body: JSON.stringify({ error: e.message }),
+      body: JSON.stringify({ error: err.message }),
     };
   }
 };
